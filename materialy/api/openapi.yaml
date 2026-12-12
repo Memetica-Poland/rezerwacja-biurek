@@ -1,0 +1,540 @@
+openapi: 3.0.3
+info:
+  title: BiuroKalendarz API
+  version: 2.3.1
+  description: |
+    API systemu BiuroKalendarz do rezerwacji zasobów biurowych: sal konferencyjnych (`room`)
+    oraz stanowisk pracy (`desk`).
+
+    Dokument przekazany przez dział IT firmy Nordwind Logistics. Dostawca: Kalendaria sp. z o.o. (dane fikcyjne).
+
+    **Uwierzytelnianie.** Wszystkie wywołania wymagają tokenu OAuth 2.0 wydanego przez firmowy
+    serwer tożsamości (logowanie kontem firmowym, SSO). Rola użytkownika (`user` albo `admin`)
+    pochodzi z grup w katalogu firmowym.
+
+    **Strefa czasowa.** Wszystkie daty i godziny są w strefie Europe/Warsaw.
+  contact:
+    name: Wsparcie Kalendaria
+    email: wsparcie@kalendaria.example
+servers:
+  - url: https://biurokalendarz.nordwind.example/api/v2
+    description: Produkcja
+  - url: https://test-biurokalendarz.nordwind.example/api/v2
+    description: Środowisko testowe
+
+security:
+  - firmoweSSO: []
+
+tags:
+  - name: Zasoby
+    description: Sale i biurka
+  - name: Rezerwacje
+    description: Tworzenie, odczyt i anulowanie rezerwacji
+  - name: Ustawienia
+    description: Ustawienia instancji (tylko administrator)
+
+paths:
+  /resources:
+    get:
+      tags: [Zasoby]
+      summary: Lista zasobów
+      description: Zwraca listę zasobów. Zasoby wyłączone (`active=false`) są pomijane, chyba że wywołuje administrator z parametrem `includeInactive=true`.
+      operationId: listResources
+      parameters:
+        - name: type
+          in: query
+          schema:
+            $ref: '#/components/schemas/ResourceType'
+        - name: floor
+          in: query
+          schema:
+            type: integer
+        - name: zone
+          in: query
+          schema:
+            type: string
+            enum: [otwarta, cicha]
+        - name: includeInactive
+          in: query
+          description: Tylko dla roli `admin`.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Lista zasobów
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Resource'
+    post:
+      tags: [Zasoby]
+      summary: Dodanie zasobu
+      description: Tylko rola `admin`. Identyfikator zasobu musi być unikalny w obrębie instancji.
+      operationId: createResource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResourceInput'
+      responses:
+        '201':
+          description: Zasób utworzony
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Zasób o takim identyfikatorze już istnieje (`RESOURCE_EXISTS`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /resources/{resourceId}:
+    patch:
+      tags: [Zasoby]
+      summary: Zmiana zasobu, w tym wyłączenie
+      description: |
+        Tylko rola `admin`. Ustawienie `active=false` wyłącza zasób.
+        Przyszłe rezerwacje wyłączonego zasobu są anulowane ze statusem `cancelled_by_admin`.
+        System nie wysyła żadnych powiadomień do właścicieli anulowanych rezerwacji.
+      operationId: updateResource
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                active:
+                  type: boolean
+                zone:
+                  type: string
+                  enum: [otwarta, cicha]
+                name:
+                  type: string
+      responses:
+        '200':
+          description: Zasób zmieniony
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Resource'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /resources/{resourceId}/availability:
+    get:
+      tags: [Zasoby]
+      summary: Dostępność zasobu w danym dniu
+      operationId: getAvailability
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+        - name: date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Dostępność
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resourceId:
+                    type: string
+                  date:
+                    type: string
+                    format: date
+                  available:
+                    type: boolean
+
+  /availability:
+    get:
+      tags: [Zasoby]
+      summary: Wolne zasoby w danym dniu
+      description: Zwraca zasoby danego typu wolne w podanym dniu. Dla dni wolnych od pracy zwraca pustą listę.
+      operationId: listAvailable
+      parameters:
+        - name: type
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/ResourceType'
+        - name: date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Lista wolnych zasobów
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Resource'
+
+  /bookings:
+    get:
+      tags: [Rezerwacje]
+      summary: Lista rezerwacji
+      description: |
+        Rola `user` widzi wyłącznie własne rezerwacje (parametr `owner` jest ignorowany).
+        Rola `admin` może filtrować po dowolnym właścicielu i zasobie.
+      operationId: listBookings
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: owner
+          in: query
+          schema:
+            type: string
+        - name: resourceId
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista rezerwacji, posortowana rosnąco po dacie
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Booking'
+    post:
+      tags: [Rezerwacje]
+      summary: Utworzenie rezerwacji
+      description: |
+        Tworzy rezerwację zasobu dla zalogowanego użytkownika.
+
+        Zasady walidacji:
+        * `date` nie może być wcześniejsza niż dzień bieżący ani późniejsza niż wartość `maxDaysAhead` z ustawień instancji (zob. `/settings`).
+        * Rezerwacje są możliwe tylko w dni robocze.
+        * Dla zasobów typu `desk` rezerwacja zawsze obejmuje cały dzień. Pola `startTime` i `endTime` są dla biurek ignorowane.
+        * Pole `recurrence` jest obsługiwane wyłącznie dla zasobów typu `room`.
+        * Użytkownik może mieć najwyżej jedną aktywną rezerwację zasobu typu `desk` w danym dniu.
+      operationId: createBooking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookingInput'
+      responses:
+        '201':
+          description: Rezerwacja utworzona
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '409':
+          description: |
+            Konflikt. Możliwe kody: `RESOURCE_TAKEN` (zasób zajęty), `DAILY_LIMIT` (użytkownik ma już rezerwację biurka w tym dniu).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: |
+            Błąd walidacji. Możliwe kody: `DATE_OUT_OF_RANGE`, `NON_WORKING_DAY`, `RECURRENCE_NOT_SUPPORTED`, `RESOURCE_INACTIVE`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /bookings/{bookingId}:
+    get:
+      tags: [Rezerwacje]
+      summary: Szczegóły rezerwacji
+      operationId: getBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: Rezerwacja
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Rezerwacje]
+      summary: Anulowanie rezerwacji
+      description: |
+        Anuluje rezerwację. Operację może wykonać właściciel rezerwacji albo użytkownik z rolą `admin`.
+        Pozostali otrzymują błąd `403`. API nie rozpoznaje relacji przełożony i podwładny.
+      operationId: cancelBooking
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '204':
+          description: Rezerwacja anulowana
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /bookings/{bookingId}/check-in:
+    post:
+      tags: [Rezerwacje]
+      summary: Potwierdzenie obecności (check-in)
+      description: |
+        Potwierdza, że właściciel rezerwacji jest na miejscu. Możliwe tylko w dniu rezerwacji
+        i tylko przez właściciela.
+
+        Jeśli w ustawieniach instancji włączono `autoRelease`, rezerwacje bez check-in do godziny
+        `checkInDeadline` są automatycznie zwalniane (status `released`). Domyślnie `autoRelease` jest wyłączone.
+      operationId: checkIn
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: Obecność potwierdzona
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Check-in poza dniem rezerwacji albo po godzinie `checkInDeadline` (`CHECKIN_NOT_ALLOWED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /settings:
+    get:
+      tags: [Ustawienia]
+      summary: Odczyt ustawień instancji
+      description: Dostępne dla wszystkich zalogowanych użytkowników.
+      operationId: getSettings
+      responses:
+        '200':
+          description: Ustawienia
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+    patch:
+      tags: [Ustawienia]
+      summary: Zmiana ustawień instancji
+      description: Tylko rola `admin`. Wartość `maxDaysAhead` jest ograniczona licencją do zakresu od 1 do 14.
+      operationId: updateSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Settings'
+      responses:
+        '200':
+          description: Ustawienia zmienione
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Wartość poza dopuszczalnym zakresem (`SETTING_OUT_OF_RANGE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    firmoweSSO:
+      type: oauth2
+      description: Logowanie kontem firmowym przez firmowy serwer tożsamości.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://login.nordwind.example/oauth2/authorize
+          tokenUrl: https://login.nordwind.example/oauth2/token
+          scopes:
+            bookings: Rezerwacje zasobów
+
+  parameters:
+    ResourceId:
+      name: resourceId
+      in: path
+      required: true
+      schema:
+        type: string
+        example: B2-14
+    BookingId:
+      name: bookingId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    Forbidden:
+      description: Brak uprawnień (`FORBIDDEN`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Nie znaleziono (`NOT_FOUND`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    ResourceType:
+      type: string
+      enum: [room, desk]
+
+    Resource:
+      type: object
+      properties:
+        id:
+          type: string
+          example: B2-14
+        type:
+          $ref: '#/components/schemas/ResourceType'
+        name:
+          type: string
+        floor:
+          type: integer
+          example: 2
+        zone:
+          type: string
+          enum: [otwarta, cicha]
+        active:
+          type: boolean
+        capacity:
+          type: integer
+          description: Dla `desk` zawsze 1.
+
+    ResourceInput:
+      type: object
+      required: [id, type, floor]
+      properties:
+        id:
+          type: string
+        type:
+          $ref: '#/components/schemas/ResourceType'
+        name:
+          type: string
+        floor:
+          type: integer
+        zone:
+          type: string
+          enum: [otwarta, cicha]
+        capacity:
+          type: integer
+
+    BookingInput:
+      type: object
+      required: [resourceId, date]
+      properties:
+        resourceId:
+          type: string
+        date:
+          type: string
+          format: date
+        startTime:
+          type: string
+          example: "09:00"
+          description: Tylko dla `room`.
+        endTime:
+          type: string
+          example: "12:00"
+          description: Tylko dla `room`.
+        recurrence:
+          $ref: '#/components/schemas/Recurrence'
+
+    Recurrence:
+      type: object
+      description: Reguła powtarzania. Tylko dla zasobów typu `room`.
+      properties:
+        frequency:
+          type: string
+          enum: [weekly]
+        dayOfWeek:
+          type: string
+          enum: [MON, TUE, WED, THU, FRI]
+        until:
+          type: string
+          format: date
+
+    Booking:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        resourceId:
+          type: string
+        owner:
+          type: string
+          description: Login właściciela rezerwacji.
+        date:
+          type: string
+          format: date
+        startTime:
+          type: string
+        endTime:
+          type: string
+        status:
+          type: string
+          enum: [booked, checked_in, released, cancelled, cancelled_by_admin]
+        createdAt:
+          type: string
+          format: date-time
+
+    Settings:
+      type: object
+      properties:
+        maxDaysAhead:
+          type: integer
+          minimum: 1
+          maximum: 14
+          default: 14
+        autoRelease:
+          type: boolean
+          default: false
+        checkInDeadline:
+          type: string
+          example: "10:00"
+          default: "10:00"
+
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+        message:
+          type: string
